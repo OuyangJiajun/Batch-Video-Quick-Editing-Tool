@@ -483,6 +483,29 @@ def delete_source(src, outpath):
         return '原片没删掉：%s' % e
 
 
+def remove_source(src):
+    """直接删原片（不依赖成片，手动删除用）。返回 (是否已删掉, 提示语)"""
+    try:
+        s = os.path.abspath(src)
+    except Exception:
+        return False, '原片未删除'
+    if not os.path.isfile(s):
+        return True, '原片已不存在'
+    if s.lower().startswith(TMP_LOWER):
+        try:
+            os.remove(s)
+            return True, '临时副本已删除'
+        except Exception as e:
+            return False, '原片没删掉：%s' % e
+    if os.name == 'nt' and _recycle_win32(s):
+        return True, '原片已移入回收站'
+    try:
+        os.remove(s)
+        return True, '原片已删除'
+    except Exception as e:
+        return False, '原片没删掉：%s' % e
+
+
 def lib_forget(path):
     """把已删除的文件从待剪列表里摘掉"""
     try:
@@ -1995,6 +2018,44 @@ class Handler(BaseHTTPRequestHandler):
             prewarm_boost(src)          # 这部的段先编，导出时才快
             EXPORT_WAKE.set()
             return self._json({'ok': True, 'job': sanitize_job(job), 'out': outpath})
+
+        if p == '/api/delete-source':
+            body = self._read_body()
+            src = (body.get('src') or '').strip() or (STATE['video'] or '')
+            src = os.path.abspath(src) if src else ''
+            if not src or not os.path.isfile(src):
+                return self._err('文件不存在或已被删除')
+            if job_for_src(src):
+                return self._err('这部正在后台剪辑，等它跑完再删')
+            key = os.path.abspath(src).lower()
+            cdir = cache_dir_for(src)           # 删之前算，删完指纹就变了
+            pxy = PROXIES.get(key) or proxy_path(src)
+            clear_cache(src)                    # 预编码缓存和队列一起清掉
+            ok, note = False, ''
+            for _ in range(5):                  # 预览/预编码可能还占着文件，短暂重试
+                ok, note = remove_source(src)
+                if ok:
+                    break
+                time.sleep(0.4)
+            if not ok:
+                return self._err(note or '原片没删掉')
+            lib_forget(src)
+            drop_project(src)
+            shutil.rmtree(cdir, ignore_errors=True)
+            with PROXY_QLOCK:
+                PROXY_JOBS.pop(src, None)
+                if src in PROXY_Q:
+                    PROXY_Q.remove(src)
+            PROXY_READY.discard(key)
+            PROXY_FAIL.discard(src)
+            PROXIES.pop(key, None)
+            safe_unlink(pxy)
+            if STATE.get('video') and os.path.abspath(STATE['video']) == src:
+                STATE['video'] = None
+                STATE['proxy'] = None
+                STATE['info'] = {}
+            log_export(src, '-', 0, '原片已删')
+            return self._json({'ok': True, 'note': note, 'path': src})
 
         if p == '/api/jobs/clear':
             with LOCK:

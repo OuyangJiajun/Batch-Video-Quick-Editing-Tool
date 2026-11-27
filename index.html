@@ -28,6 +28,10 @@ button.primary{background:linear-gradient(180deg,var(--seg2),var(--accent2)); bo
 button.primary:hover{filter:brightness(1.08)}
 /* 「标记为已处理」：已标记时变成选中态（蓝底描边），一眼能区分撤销和标记 */
 #btnMark.on{background:#16233a; border-color:var(--seg2); color:#cfe4ff}
+/* 「删除原视频」：危险操作，红色描边，鼠标悬停再加深 */
+#btnDeleteSrc{color:#ff9d8f;border-color:#3d2222;background:#1b1414}
+#btnDeleteSrc:hover{background:#2a1717;border-color:#5c2a2a}
+#btnDeleteSrc:disabled{color:var(--dim);border-color:var(--line);background:var(--bg3)}
 button.ghost{background:transparent}
 button.mini{padding:3px 7px; font-size:12px; border-radius:6px}
 input[type=text],input[type=number],select{
@@ -459,6 +463,12 @@ kbd{
           <button id="btnMark" style="flex:1"
             title="这部片子不需要剪，直接记成已处理（快捷键 M）。已处理的片子按 ⏭ 会跳过">
             <span id="btnMarkTx">✓ 标记为已处理（不用剪）</span>
+          </button>
+        </div>
+        <div class="r" style="margin:7px 0 0">
+          <button id="btnDeleteSrc" style="flex:1"
+            title="直接删除当前这部片子的原视频（先进回收站，可还原）。删除后它会从列表和标注里一起消失">
+            <span>🗑 删除原视频</span>
           </button>
         </div>
         <div class="msg" id="msg"></div>
@@ -1507,6 +1517,8 @@ function renderExportState(){
   $('#btnMarkTx').textContent = marked
     ? '↺ 取消「已处理」标记　M'
     : (segs.length ? '✓ 标记为已处理（有 ' + segs.length + ' 段没导出）' : '✓ 标记为已处理（不用剪）');
+  // 「删除原视频」：没打开视频或这部正在后台剪时不能点
+  $('#btnDeleteSrc').disabled = !st.hasVideo || !!j;
   const pct = j ? (j.status === 'queued' ? 0 : j.pct) : (p && p.done && !p.dirty ? 1 : 0);
   $('#prog').style.width = Math.round(pct * 100) + '%';
   updatePw();
@@ -1565,6 +1577,47 @@ function toggleMarked(){
   toast('已标记为已处理');
 }
 $('#btnMark').onclick = toggleMarked;
+
+/* 直接删除当前原视频：不依赖导出，删完从列表和标注里一起摘掉 */
+async function deleteSourceNow(){
+  if (!st.hasVideo){ toast('先打开一个视频'); return; }
+  if (currentJob()){ toast('这部正在后台剪辑，等它跑完再删'); return; }
+  const name = st.name || neg(st.path);
+  const p = projOf(st.path, false);
+  let w = `确定删除原视频《${name}》吗？\n\n`
+        + '· 文件会先移入 Windows 回收站，误删可以还原\n'
+        + '· 回收站放不下的大文件会被直接删除\n'
+        + '· 这部片子的标注记录会一起清掉';
+  if (p && p.segs && p.segs.length)
+    w += `\n\n注意：这部还有 ${p.segs.length} 段标注没有导出，删掉原片就没法再剪了。`;
+  if (!confirm(w)) return;
+  const r = await fetch('/api/delete-source', { method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ src: st.path }) }).then(x => x.json()).catch(e => ({ ok:false, error:String(e) }));
+  if (!r.ok){
+    toast(r.error || '删除失败');
+    setMsg(r.error || '删除失败', 'err');
+    return;
+  }
+  const gone = st.path;
+  const goneIdx = S.lib.items.findIndex(it => it.path === gone);
+  S.gonePath = gone;
+  S.goneIndex = Math.max(0, goneIdx);
+  delete S.proj[gone];
+  needsPush.delete(gone);
+  delete S.proxyOff[gone];
+  saveProxyOff();
+  S.lib.items = S.lib.items.filter(it => it.path !== gone);
+  persist();
+  if (st.path === gone){
+    st.hasVideo = false;
+    v.pause();
+    setMsg(`《${name}》${r.note || '原片已删除'}，已从列表移除`, 'ok');
+  }
+  toast(`《${name}》${r.note || '原片已删除'}`);
+  renderLib(); renderExportState();
+  if (goneIdx >= 0 && S.lib.items.length) step(1);   // 列表里还有片子就顺势切到下一部
+}
+$('#btnDeleteSrc').onclick = deleteSourceNow;
 
 $('#btnExportAll').onclick = async () => {
   const todo = [];
